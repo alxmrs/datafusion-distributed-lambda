@@ -247,7 +247,8 @@ async fn session(
     };
     let mut settings = Settings::default();
     settings.project = Some(options.project);
-    settings.concurrency = tasks.max(1);
+    // Each dispatcher is given at least one, even with no task to run.
+    settings.concurrency = tasks.max(dispatchers.unwrap_or(1));
     settings.return_stats = stats;
     if let Some(dispatchers) = dispatchers {
         settings.dispatchers = Some(dispatchers);
