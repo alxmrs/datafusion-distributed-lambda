@@ -41,9 +41,16 @@ use futures::{FutureExt, StreamExt};
 use http::HeaderMap;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
-use tokio::sync::OnceCell;
+use std::time::Duration;
+use tokio::sync::{OnceCell, Semaphore};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
+
+/// How long a query that has returned its rows waits for its shuffles'
+/// objects to be deleted.
+const DELETION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Every task routed to a URL of its own, and no worker behind any of them.
 #[derive(Clone)]
@@ -52,12 +59,17 @@ pub(crate) struct Exchange(Arc<Inner>);
 struct Inner {
     backend: Arc<dyn Backend>,
     queries: Mutex<HashMap<Uuid, Query>>,
+    /// Shared by every read of a shuffle that the client makes itself, for a
+    /// plan's head.
+    reads: Arc<Semaphore>,
 }
 
 #[derive(Default)]
 struct Query {
     stages: HashMap<usize, Arc<StageRun>>,
     open_channels: usize,
+    /// Of the objects of shuffles that have been read.
+    deletions: Vec<JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -96,6 +108,7 @@ impl Exchange {
         Self(Arc::new(Inner {
             backend,
             queries: Mutex::default(),
+            reads: shuffle::reads(),
         }))
     }
 
@@ -132,15 +145,37 @@ impl Exchange {
         Ok(())
     }
 
-    fn close_channel(&self, query: Uuid) {
+    /// Closes one of `query`'s coordinator channels. The last also deletes
+    /// any objects its shuffles have left, and waits for all its deletions.
+    async fn close_channel(&self, query: Uuid) {
+        let ended = {
+            let mut queries = self.0.queries.lock().unwrap();
+            let Some(q) = queries.get_mut(&query) else {
+                return;
+            };
+            q.open_channels -= 1;
+            if q.open_channels > 0 {
+                return;
+            }
+            queries.remove(&query)
+        };
+        let Some(mut ended) = ended else {
+            return;
+        };
+        let left = ended.stages.values().filter_map(|run| run.delete_objects());
+        ended.deletions.extend(left);
+        let deletions = futures::future::join_all(ended.deletions);
+        if timeout(DELETION_TIMEOUT, deletions).await.is_err() {
+            log::warn!("still deleting query {query}'s shuffles after {DELETION_TIMEOUT:?}");
+        }
+    }
+
+    /// Starts deleting the objects of `query`'s `stage`, all of them read.
+    fn delete_objects(&self, query: Uuid, stage: usize) {
         let mut queries = self.0.queries.lock().unwrap();
         if let Some(q) = queries.get_mut(&query) {
-            q.open_channels -= 1;
-            if q.open_channels == 0
-                && let Some(query) = queries.remove(&query)
-            {
-                query.stages.values().for_each(|run| run.delete_objects());
-            }
+            let deletion = q.stages.get(&stage).and_then(|run| run.delete_objects());
+            q.deletions.extend(deletion);
         }
     }
 
@@ -258,7 +293,7 @@ impl Exchange {
         // Nothing else reads the stages this one did. Any it leaves, as when
         // a query fails, are deleted as the query ends.
         for read in reads(&plans[0], 0, plans.len())? {
-            self.stage(query, read.stage)?.delete_objects();
+            self.delete_objects(query, read.stage);
         }
         self.report(query, stage, task_metrics(&outputs)?)?;
         Ok(Arc::new(outputs))
@@ -334,20 +369,21 @@ impl Exchange {
 }
 
 impl StageRun {
-    /// Deletes its objects, without the query waiting for it. It can miss
-    /// some, such as those of a task that failed, or if the client exits
-    /// first, which a lifecycle rule on the bucket is to delete.
-    fn delete_objects(&self) {
+    /// Starts deleting its objects, if it has any. It can't know of some,
+    /// such as those of a task that failed, which a lifecycle rule on the
+    /// bucket is to delete.
+    fn delete_objects(&self) -> Option<JoinHandle<()>> {
         let objects = std::mem::take(&mut *self.objects.lock().unwrap());
-        if let Some(runtime) = self.runtime.get().filter(|_| !objects.is_empty()) {
-            let runtime = Arc::clone(runtime);
-            tokio::spawn(async move {
-                let count = objects.len();
-                if let Err(e) = shuffle::delete(&runtime, objects).await {
-                    log::warn!("couldn't delete all of a shuffle's {count} objects: {e}");
-                }
-            });
+        if objects.is_empty() {
+            return None;
         }
+        let runtime = Arc::clone(self.runtime.get()?);
+        Some(tokio::spawn(async move {
+            let count = objects.len();
+            if let Err(e) = shuffle::delete(&runtime, objects).await {
+                log::warn!("couldn't delete all of a shuffle's {count} objects: {e}");
+            }
+        }))
     }
 }
 
@@ -529,12 +565,17 @@ impl WorkerChannel for Exchange {
             reports[key.task_number] = Some(tx);
         }
         let this = self.clone();
-        tokio::spawn(async move {
+        let closed = tokio::spawn(async move {
             from_coordinator.for_each(|_| async {}).await;
-            this.close_channel(key.query_id);
+            this.close_channel(key.query_id).await;
         });
+        // A query's result ends only once its tasks' streams have. So this
+        // one ends after its channel is closed, and a client that exits when
+        // it has its result has deleted its shuffles' objects.
+        let closed = stream::once(closed).filter_map(|_| async { None });
         Ok(rx
             .map(|metrics| Ok(WorkerToCoordinatorMsg::TaskMetrics(metrics)))
+            .chain(closed)
             .boxed())
     }
 
@@ -555,7 +596,7 @@ impl WorkerChannel for Exchange {
         let partitions = request.target_partition_start..request.target_partition_end;
         if let Some(shuffled) = &output.shuffled {
             let slice = shuffled.slice(partitions)?;
-            return Ok(slice.streams(&task_ctx.runtime_env(), &shuffle::reads()));
+            return Ok(slice.streams(&task_ctx.runtime_env(), &self.0.reads));
         }
         partitions
             .map(|p| {

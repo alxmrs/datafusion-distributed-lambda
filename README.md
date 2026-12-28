@@ -100,14 +100,15 @@ under `dfl-shuffle/`, in the buckets given to `--allow-bucket`.
 Each producer writes one object holding every consumer's share, and each
 consumer reads its own with a range request, so a shuffle makes one PUT per
 producer, and at most one GET per producer and consumer. A shuffle of up to
-`map_lambda.shuffle_inline_bytes` (4 MiB by default) goes through the client
+`map_lambda.shuffle_inline_bytes` (1 MiB by default) goes through the client
 instead, as a stage's other outputs do. The objects are compressed as
 `distributed.compression` says.
 
 The client deletes a shuffle's objects once they've been read, with the
 credentials the session has for their bucket. In `dfl` it has those once a
-table in the bucket has been created. Some can be left behind, such as when
-a query fails, so add a [lifecycle
+table in the bucket has been created, and until then a query that shuffles is
+refused. Some objects can be left behind, such as when a query fails, so add
+a [lifecycle
 rule](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html)
 to the bucket that expires objects under `dfl-shuffle/` after a day.
 

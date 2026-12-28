@@ -10,6 +10,8 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::{DistributedExt, display_plan_ascii};
 use datafusion_distributed_lambda::testing::InProcessExt;
 use datafusion_distributed_lambda::{MapLambdaExt, StageCalls};
+use object_store::local::LocalFileSystem;
+use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -124,12 +126,19 @@ async fn queries_in_one_session() -> Result<()> {
 }
 
 /// q4 joins with both sides shuffled. With somewhere to write their rows, it
-/// runs, and leaves none of them behind.
+/// runs, and leaves none of them behind when it returns, however slowly
+/// they're deleted.
 #[tokio::test]
 async fn shuffled_join() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let location = Url::from_directory_path(dir.path()).unwrap();
     let ctx = session().await?;
+    let slow = ThrottleConfig {
+        wait_delete_per_call: Duration::from_millis(100),
+        ..ThrottleConfig::default()
+    };
+    let store = ThrottledStore::new(LocalFileSystem::new(), slow);
+    ctx.register_object_store(&location, Arc::new(store));
     ctx.sql(&format!("SET map_lambda.shuffle_location = '{location}'"))
         .await?;
     ctx.sql("SET map_lambda.shuffle_inline_bytes = 0").await?;
@@ -139,16 +148,10 @@ async fn shuffled_join() -> Result<()> {
     assert!(plan.contains("NetworkShuffleExec"), "{plan}");
     check_sql(&ctx, &sql).await?;
 
-    // The query's directory shows that rows were written. They're deleted
-    // without the query waiting for it.
+    // The query's directory shows that rows were written.
     assert!(dir.path().read_dir()?.next().is_some());
-    for _ in 0..100 {
-        if files(dir.path())? == 0 {
-            return Ok(());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("{} files left", files(dir.path())?);
+    assert_eq!(files(dir.path())?, 0);
+    Ok(())
 }
 
 fn files(dir: &Path) -> Result<usize> {
@@ -173,6 +176,22 @@ async fn shuffled_join_with_nowhere_to_write_is_refused() -> Result<()> {
         .await
         .unwrap_err();
     assert!(refused.to_string().contains("a shuffle of rows"));
+    Ok(())
+}
+
+/// Every task would write the first to the same object, and the client
+/// couldn't delete what's written to the second.
+#[tokio::test]
+async fn unusable_shuffle_locations_are_refused() -> Result<()> {
+    let sql = std::fs::read_to_string("../../queries/q4.sql")?;
+    for location in ["file:///tmp/run#1/", "s3://unregistered/"] {
+        let ctx = session().await?;
+        ctx.sql(&format!("SET map_lambda.shuffle_location = '{location}'"))
+            .await?;
+        let refused = ctx.sql(&sql).await?.create_physical_plan().await;
+        let refused = refused.unwrap_err().to_string();
+        assert!(refused.contains(location), "{refused}");
+    }
     Ok(())
 }
 

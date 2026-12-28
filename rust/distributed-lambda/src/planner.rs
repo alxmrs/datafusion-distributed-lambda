@@ -50,8 +50,10 @@ extensions_options! {
         /// The most bytes one shuffle may pass through the client, rather
         /// than by `shuffle_location`. Each of a stage's tasks has an equal
         /// share, and writes its rows to `shuffle_location` if they're over
-        /// it.
-        pub shuffle_inline_bytes: usize, default = 4 * 1024 * 1024
+        /// it. If all the rows have one key, one task is sent them all, a
+        /// third larger in base64, from every shuffle it reads. Lambda takes
+        /// at most 6 MiB, so the default leaves room for four.
+        pub shuffle_inline_bytes: usize, default = 1024 * 1024
     }
 }
 
@@ -213,7 +215,7 @@ impl QueryPlanner for MapLambdaQueryPlanner {
             return internal_err!("no distributed planner to wrap");
         };
         let plan = prev.create_physical_plan(logical_plan, session).await?;
-        refuse_what_cant_run(&plan, session.config_options())?;
+        refuse_what_cant_run(&plan, session)?;
         Ok(plan)
     }
 }
@@ -222,16 +224,12 @@ impl QueryPlanner for MapLambdaQueryPlanner {
 /// or whose stages meet in a way [`Exchange`] can't run. Without a
 /// `shuffle_location`, a shuffle passes through the client, so only partial
 /// aggregates may be shuffled, not rows.
-fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>, options: &ConfigOptions) -> Result<()> {
-    let location = options
+fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>, session: &dyn Session) -> Result<()> {
+    let location = session
+        .config_options()
         .extensions
         .get::<MapLambdaConfig>()
         .and_then(|options| options.shuffle_location.as_deref());
-    if let Some(location) = location
-        && let Err(e) = Url::parse(location)
-    {
-        return plan_err!("map_lambda.shuffle_location is {location}, not a URL: {e}");
-    }
     plan.apply(|node| {
         let supported = node.is::<NetworkCoalesceExec>()
             || node.is::<NetworkShuffleExec>()
@@ -239,14 +237,17 @@ fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>, options: &ConfigOptions) 
         if node.is_network_boundary() && !supported {
             return not_impl_err!("{} between stages", node.name());
         }
-        if node.is::<NetworkShuffleExec>()
-            && location.is_none()
-            && !shuffles_partial_aggregate(node)
-        {
-            return not_impl_err!(
-                "a shuffle of rows, which would pass through the client: \
-                 set map_lambda.shuffle_location"
-            );
+        if node.is::<NetworkShuffleExec>() {
+            match location {
+                Some(location) => check_shuffle_location(location, session)?,
+                None if shuffles_partial_aggregate(node) => {}
+                None => {
+                    return not_impl_err!(
+                        "a shuffle of rows, which would pass through the client: \
+                         set map_lambda.shuffle_location"
+                    );
+                }
+            }
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -263,6 +264,31 @@ fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>, options: &ConfigOptions) 
     })?;
     if scans_in_head {
         return not_impl_err!("a plan whose head scans, which the client would run");
+    }
+    Ok(())
+}
+
+/// Refuses a location that tasks can't add their objects' names to, or that
+/// the client, which deletes the objects, has no object store for.
+fn check_shuffle_location(location: &str, session: &dyn Session) -> Result<()> {
+    let url = match Url::parse(location) {
+        Ok(url) => url,
+        Err(e) => {
+            return plan_err!("map_lambda.shuffle_location is {location}, not a URL: {e}");
+        }
+    };
+    // Names added after either wouldn't be part of the path, so every task
+    // would write the same object.
+    if url.query().is_some() || url.fragment().is_some() {
+        return plan_err!("map_lambda.shuffle_location is {location}, which has a ? or #");
+    }
+    let stores = &session.runtime_env().object_store_registry;
+    if let Err(e) = stores.get_store(&url) {
+        return plan_err!(
+            "map_lambda.shuffle_location is {location}, which this session can't access. \
+             Register an object store for it, as creating a table in the same bucket does \
+             in dfl: {e}"
+        );
     }
     Ok(())
 }

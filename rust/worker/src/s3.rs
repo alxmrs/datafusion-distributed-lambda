@@ -3,16 +3,21 @@ use datafusion::common::{Result, internal_datafusion_err};
 use datafusion::execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
 use futures::StreamExt;
 use futures::stream::BoxStream;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    ClientConfigKey, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use url::Url;
+
+/// The longest an S3 request may take, its body included. A task writes its
+/// share of a shuffle in one, of up to S3's limit of 5 GB, which
+/// object_store's default of 30 seconds is too short for.
+const REQUEST_TIMEOUT: &str = "120 seconds";
 
 /// Makes an S3 store, with credentials and region from the environment, for
 /// each bucket on first use: a worker can't know which buckets its tasks
@@ -43,6 +48,10 @@ impl ObjectStoreRegistry for S3Registry {
             .ok_or_else(|| internal_datafusion_err!("no bucket in {url}"))?;
         let s3 = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
+            .with_config(
+                AmazonS3ConfigKey::Client(ClientConfigKey::Timeout),
+                REQUEST_TIMEOUT,
+            )
             .build()?;
         let store: Arc<dyn ObjectStore> = Arc::new(Counted(Arc::new(s3)));
         self.0.register_store(url, Arc::clone(&store));
