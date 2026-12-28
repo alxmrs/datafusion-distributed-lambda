@@ -38,6 +38,8 @@ use url::Url;
 mod exchange;
 mod planner;
 mod reduction_tree;
+#[cfg(test)]
+mod simulator;
 
 pub use datafusion_distributed_lambda_worker::runtime_env;
 pub use planner::{MapLambdaConfig, MapLambdaExt};

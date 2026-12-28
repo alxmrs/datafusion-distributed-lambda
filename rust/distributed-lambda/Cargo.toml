@@ -18,5 +18,9 @@ url = { workspace = true }
 uuid = "1"
 
 [dev-dependencies]
+fastrand = "2"
+map-lambda-combiner = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
+map-lambda-protocol = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
+tempfile = "3"
 datafusion-datasets = { git = "https://github.com/datafusion-contrib/datafusion-distributed", rev = "8089c6dc1fbc8437901f4535919d4e507cc2156e" }
 datafusion-distributed = { workspace = true, features = ["integration"] }
