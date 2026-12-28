@@ -2104,6 +2104,7 @@ dependencies = [
  "datafusion-distributed-lambda-worker",
  "futures",
  "http",
+ "log",
  "map-lambda-client",
  "serde",
  "serde_json",
@@ -2140,12 +2141,15 @@ name = "datafusion-distributed-lambda-worker"
 version = "0.1.0"
 dependencies = [
  "arrow",
+ "arrow-select",
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "datafusion",
  "datafusion-distributed",
  "datafusion-proto",
  "futures",
+ "http",
  "lambda_runtime",
  "map-lambda-combiner",
  "object_store",
@@ -2153,6 +2157,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
+ "uuid",
  "zstd 0.14.5",
 ]
 

@@ -10,7 +10,9 @@ use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_distributed::{DistributedExt, display_plan_ascii};
 use datafusion_distributed_lambda::testing::InProcessExt;
 use datafusion_distributed_lambda::{MapLambdaExt, StageCalls};
+use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use url::Url;
 
 const DFD_TPCH: &str = "../../../datafusion-distributed/testdata/tpch_parquet/scale_factor=0.02/max_file_size=400000/dictionary=pages/sorted=false";
@@ -121,10 +123,47 @@ async fn queries_in_one_session() -> Result<()> {
     Ok(())
 }
 
-/// q4 joins with both sides shuffled, sending their rows through the
+/// q4 joins with both sides shuffled. With somewhere to write their rows, it
+/// runs, and leaves none of them behind.
+#[tokio::test]
+async fn shuffled_join() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let location = Url::from_directory_path(dir.path()).unwrap();
+    let ctx = session().await?;
+    ctx.sql(&format!("SET map_lambda.shuffle_location = '{location}'"))
+        .await?;
+    ctx.sql("SET map_lambda.shuffle_inline_bytes = 0").await?;
+    let sql = std::fs::read_to_string("../../queries/q4.sql")?;
+    let plan = ctx.sql(&sql).await?.create_physical_plan().await?;
+    let plan = display_plan_ascii(plan.as_ref(), false);
+    assert!(plan.contains("NetworkShuffleExec"), "{plan}");
+    check_sql(&ctx, &sql).await?;
+
+    // The query's directory shows that rows were written. They're deleted
+    // without the query waiting for it.
+    assert!(dir.path().read_dir()?.next().is_some());
+    for _ in 0..100 {
+        if files(dir.path())? == 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{} files left", files(dir.path())?);
+}
+
+fn files(dir: &Path) -> Result<usize> {
+    let mut count = 0;
+    for entry in dir.read_dir()? {
+        let path = entry?.path();
+        count += if path.is_dir() { files(&path)? } else { 1 };
+    }
+    Ok(count)
+}
+
+/// Without `map_lambda.shuffle_location`, q4's rows would go through the
 /// client.
 #[tokio::test]
-async fn shuffled_join_is_refused() -> Result<()> {
+async fn shuffled_join_with_nowhere_to_write_is_refused() -> Result<()> {
     let sql = std::fs::read_to_string("../../queries/q4.sql")?;
     let refused = session()
         .await?

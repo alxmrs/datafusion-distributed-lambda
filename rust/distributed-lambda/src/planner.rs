@@ -28,6 +28,7 @@ use datafusion_distributed::{
     NetworkShuffleExec, SessionStateBuilderExt,
 };
 use std::sync::Arc;
+use url::Url;
 
 extensions_options! {
     /// map-lambda's options, set as `map_lambda.*`.
@@ -42,6 +43,15 @@ extensions_options! {
         /// A `cargo lambda watch` to call, such as `http://localhost:9000`,
         /// rather than AWS.
         pub endpoint_url: Option<String>, default = None
+        /// Where a shuffle's rows are written on their way from one stage to
+        /// the next, such as `s3://<bucket>/dfl-shuffle/`. Unset, a query
+        /// that shuffles rows is refused.
+        pub shuffle_location: Option<String>, default = None
+        /// The most bytes one shuffle may pass through the client, rather
+        /// than by `shuffle_location`. Each of a stage's tasks has an equal
+        /// share, and writes its rows to `shuffle_location` if they're over
+        /// it.
+        pub shuffle_inline_bytes: usize, default = 4 * 1024 * 1024
     }
 }
 
@@ -72,6 +82,12 @@ pub trait MapLambdaExt: Sized {
 
     /// Sets [`MapLambdaConfig::endpoint_url`].
     fn with_map_lambda_endpoint_url(self, endpoint_url: &str) -> Result<Self>;
+
+    /// Sets [`MapLambdaConfig::shuffle_location`].
+    fn with_map_lambda_shuffle_location(self, shuffle_location: &str) -> Result<Self>;
+
+    /// Sets [`MapLambdaConfig::shuffle_inline_bytes`].
+    fn with_map_lambda_shuffle_inline_bytes(self, shuffle_inline_bytes: usize) -> Result<Self>;
 }
 
 impl MapLambdaExt for SessionStateBuilder {
@@ -90,6 +106,18 @@ impl MapLambdaExt for SessionStateBuilder {
     fn with_map_lambda_endpoint_url(self, endpoint_url: &str) -> Result<Self> {
         Ok(set(self, |options| {
             options.endpoint_url = Some(endpoint_url.to_string())
+        }))
+    }
+
+    fn with_map_lambda_shuffle_location(self, shuffle_location: &str) -> Result<Self> {
+        Ok(set(self, |options| {
+            options.shuffle_location = Some(shuffle_location.to_string())
+        }))
+    }
+
+    fn with_map_lambda_shuffle_inline_bytes(self, shuffle_inline_bytes: usize) -> Result<Self> {
+        Ok(set(self, |options| {
+            options.shuffle_inline_bytes = shuffle_inline_bytes
         }))
     }
 }
@@ -185,16 +213,25 @@ impl QueryPlanner for MapLambdaQueryPlanner {
             return internal_err!("no distributed planner to wrap");
         };
         let plan = prev.create_physical_plan(logical_plan, session).await?;
-        refuse_what_cant_run(&plan)?;
+        refuse_what_cant_run(&plan, session.config_options())?;
         Ok(plan)
     }
 }
 
 /// Refuses a plan whose head would scan anything, as the client runs it,
-/// or whose stages meet in a way [`Exchange`] can't run. A shuffle passes
-/// through the client, so only partial aggregates may be shuffled, not
-/// rows.
-fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
+/// or whose stages meet in a way [`Exchange`] can't run. Without a
+/// `shuffle_location`, a shuffle passes through the client, so only partial
+/// aggregates may be shuffled, not rows.
+fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>, options: &ConfigOptions) -> Result<()> {
+    let location = options
+        .extensions
+        .get::<MapLambdaConfig>()
+        .and_then(|options| options.shuffle_location.as_deref());
+    if let Some(location) = location
+        && let Err(e) = Url::parse(location)
+    {
+        return plan_err!("map_lambda.shuffle_location is {location}, not a URL: {e}");
+    }
     plan.apply(|node| {
         let supported = node.is::<NetworkCoalesceExec>()
             || node.is::<NetworkShuffleExec>()
@@ -202,8 +239,14 @@ fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>) -> Result<()> {
         if node.is_network_boundary() && !supported {
             return not_impl_err!("{} between stages", node.name());
         }
-        if node.is::<NetworkShuffleExec>() && !shuffles_partial_aggregate(node) {
-            return not_impl_err!("a shuffle of rows, which would pass through the client");
+        if node.is::<NetworkShuffleExec>()
+            && location.is_none()
+            && !shuffles_partial_aggregate(node)
+        {
+            return not_impl_err!(
+                "a shuffle of rows, which would pass through the client: \
+                 set map_lambda.shuffle_location"
+            );
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
