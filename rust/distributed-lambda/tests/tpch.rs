@@ -268,23 +268,37 @@ async fn aggregate_under_a_join() -> Result<()> {
 }
 
 /// Every task of a join's stage is sent all of its build side, `part`,
-/// whether the stage's tasks run one join or share a union of them.
+/// whether the stage's tasks run one join or share a union of them. It goes by
+/// the client, or, with somewhere to write it, by there, and is then deleted.
 #[tokio::test]
 async fn broadcast_joins() -> Result<()> {
-    let ctx = session().await?;
-    for sql in [
-        "SELECT p_brand, sum(l_extendedprice) FROM lineitem JOIN part ON l_partkey = p_partkey
-         WHERE p_size = 15 GROUP BY p_brand ORDER BY p_brand",
+    let dir = tempfile::tempdir()?;
+    let by_client = session().await?;
+    let by_store = session().await?;
+    shuffle_to(&by_store, dir.path()).await?;
+    for (sql, queries) in [
+        "SELECT sum(l_extendedprice) FROM lineitem JOIN part ON l_partkey = p_partkey
+         WHERE p_size = 15",
         "SELECT count(*) FROM (
             SELECT l_orderkey FROM lineitem JOIN part ON l_partkey = p_partkey WHERE p_size = 15
             UNION ALL SELECT l_orderkey FROM lineitem JOIN part ON l_partkey = p_partkey WHERE p_size = 16
             UNION ALL SELECT l_orderkey FROM lineitem JOIN part ON l_partkey = p_partkey WHERE p_size = 17
         ) t",
-    ] {
-        let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    ]
+    .into_iter()
+    .zip(1..)
+    {
+        let plan = by_store.sql(sql).await?.create_physical_plan().await?;
         let plan = display_plan_ascii(plan.as_ref(), false);
-        assert!(plan.contains("NetworkBroadcastExec"), "{plan}");
-        check_sql(&ctx, sql).await?;
+        // A shuffle would write files too.
+        let broadcasts =
+            plan.contains("NetworkBroadcastExec") && !plan.contains("NetworkShuffleExec");
+        assert!(broadcasts, "{plan}");
+        check_sql(&by_client, sql).await?;
+        check_sql(&by_store, sql).await?;
+        // Each query that wrote rows leaves an empty directory.
+        assert_eq!(dir.path().read_dir()?.count(), queries);
+        assert_eq!(files(dir.path())?, 0);
     }
     Ok(())
 }

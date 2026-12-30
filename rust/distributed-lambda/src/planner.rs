@@ -46,14 +46,17 @@ extensions_options! {
         pub endpoint_url: Option<String>, default = None
         /// Where a shuffle's rows are written on their way from one stage to
         /// the next, such as `s3://<bucket>/dfl-shuffle/`. Unset, a query
-        /// that shuffles rows is refused.
+        /// that shuffles rows is refused. The rows of a broadcast, a table
+        /// sent whole to every task of a join, are written here too, and
+        /// unset, pass through the client.
         pub shuffle_location: Option<String>, default = None
         /// The most bytes one shuffle may pass through the client, rather
         /// than by `shuffle_location`. Each of a stage's tasks has an equal
         /// share, and writes its rows to `shuffle_location` if they're over
         /// it. If all the rows have one key, one task is sent them all, a
         /// third larger in base64, from every shuffle it reads. Lambda takes
-        /// at most 6 MiB, so the default leaves room for four.
+        /// at most 6 MiB, so the default leaves room for four. For a
+        /// broadcast, the bytes sent to every task count.
         pub shuffle_inline_bytes: usize, default = 1024 * 1024
     }
 }
@@ -243,6 +246,9 @@ fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>, session: &dyn Session) ->
             || node.is::<NetworkBroadcastExec>();
         if node.is_network_boundary() && !supported {
             return not_impl_err!("{} between stages", node.name());
+        }
+        if let (true, Some(location)) = (node.is::<NetworkBroadcastExec>(), location) {
+            check_shuffle_location(location, session)?;
         }
         if node.is::<NetworkShuffleExec>() {
             if two_step_threshold != Some(DIRECT_SHUFFLES) {

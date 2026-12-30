@@ -127,15 +127,12 @@ A small enough table is instead broadcast, a copy sent to every task of the
 join, which needs no shuffle. DFD finds which are small from the files'
 statistics, so leave `datafusion.execution.collect_statistics` on for joins.
 
-A broadcast table's rows still pass through the client, in Lambda responses
-of at most 6 MB. A query that broadcasts more than that from one task fails
-with `Response payload size exceeded maximum allowed payload size`. To shuffle
-the join instead, turn broadcasts off:
-
-```sql
-SET datafusion.optimizer.hash_join_single_partition_threshold = 0;
-SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
-```
+A broadcast table's rows are written to `map_lambda.shuffle_location` too,
+unless the copies sent to all the tasks come to less than
+`map_lambda.shuffle_inline_bytes`. Without a location they all pass through
+the client, and a table that's too large fails with `Response payload size
+exceeded maximum allowed payload size`, as Lambda's responses are limited to
+6 MB.
 
 ## Building
 

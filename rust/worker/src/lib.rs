@@ -91,7 +91,7 @@ pub struct Task {
     pub number: usize,
     /// How many tasks its stage has.
     pub count: usize,
-    /// For a task whose rows are shuffled, how to pass them on.
+    /// For a task whose rows are shuffled or broadcast, how to pass them on.
     #[serde(default)]
     pub shuffle: Option<ShuffleWrite>,
 }
@@ -102,7 +102,7 @@ pub enum Input {
     /// For each of its partitions, the base64 Arrow IPC streams that make it
     /// up.
     Partitions(Vec<Vec<String>>),
-    /// This task's share of a shuffle.
+    /// This task's share of a shuffle, or all of a broadcast.
     Shuffle(ShuffleRead),
 }
 
@@ -110,9 +110,9 @@ pub enum Input {
 #[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Output {
     /// Each output partition as a base64 Arrow IPC stream, but for a task
-    /// whose rows are shuffled.
+    /// whose rows are shuffled or broadcast.
     pub partitions: Vec<String>,
-    /// The output partitions of a task whose rows are shuffled.
+    /// The output partitions of a task whose rows are shuffled or broadcast.
     #[serde(default)]
     pub shuffled: Option<Shuffled>,
     /// The [`Task::number`] of the task this is the output of.

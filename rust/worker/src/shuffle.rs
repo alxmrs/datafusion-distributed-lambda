@@ -19,6 +19,10 @@
 //! [`WorkerChannel`], DFD's interface to its workers. [`ShuffleChannel`]
 //! implements it over the blobs, so DFD decides which partitions are read,
 //! and merges them in order if they're sorted.
+//!
+//! A broadcast, which sends all of a small table to every task of a join, is
+//! passed on in the same way. Each producer writes its share of the table
+//! once, and every consumer reads all of every blob.
 
 use crate::external;
 use arrow::ipc::CompressionType;

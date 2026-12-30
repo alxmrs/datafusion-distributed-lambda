@@ -10,9 +10,10 @@
 //! channels, as the query ends.
 //!
 //! A stage's outputs pass through here to the stage that reads them, but for
-//! a shuffle's larger ones. Those go by an object store, as
-//! [`worker::shuffle`] describes, and are deleted once they've been read, or
-//! once their query has failed.
+//! the larger ones of a shuffle, or of a broadcast, whose every reader is sent
+//! all of its rows. Those go by an object store, as [`worker::shuffle`]
+//! describes, and are deleted once they've been read, or once their query has
+//! failed.
 
 use crate::{
     Backend, MapLambdaConfig, Ran, StageCall, StageCalls, epoch_seconds, external, groups,
@@ -308,7 +309,7 @@ impl Exchange {
             self.report(query, stage, task_metrics(&states)?)?;
             return Ok(Arc::new(states));
         }
-        let shuffles = is_shuffled(&plans[0]);
+        let copies = copies(&plans[0]);
         let mut tasks = Vec::with_capacity(plans.len());
         for (index, plan) in plans.iter().enumerate() {
             let inputs = self.inputs(query, plan, index, plans.len(), &ctx).await?;
@@ -318,9 +319,9 @@ impl Exchange {
                 inputs,
                 number: index,
                 count: plans.len(),
-                shuffle: match shuffles {
-                    true => Some(shuffle_write(&ctx, query, stage, plans.len())?),
-                    false => None,
+                shuffle: match copies {
+                    Some(copies) => Some(shuffle_write(&ctx, query, stage, plans.len() * copies)?),
+                    None => None,
                 },
             });
         }
@@ -380,33 +381,33 @@ impl Exchange {
                 continue;
             };
             let producers = self.outputs(query, read.stage, Arc::clone(ctx)).await?;
-            let mut partitions: Vec<Vec<String>> = match read.kind {
-                // Consumer task `index` owns this run of each producer's
-                // hash partitions.
-                ReadKind::Shuffle => {
-                    let run = index * read.partitions..(index + 1) * read.partitions;
-                    inputs.push(Input::Shuffle(ShuffleRead {
-                        location: shuffle_location(ctx, query, read.stage)?,
-                        first: run.start,
-                        producers: producers
-                            .iter()
-                            .map(|o| shuffled(o)?.slice(run.clone()))
-                            .collect::<Result<_>>()?,
-                    }));
-                    continue;
-                }
-                // Every consumer task the same, the copy `one_copy` made.
-                ReadKind::Broadcast => (0..read.partitions)
-                    .map(|p| producers.iter().map(|o| partition(o, p)).collect())
-                    .collect::<Result<_>>()?,
-                // And of a coalesce, every partition of its group of
-                // producers.
-                ReadKind::Coalesce => groups(producers.iter().collect(), tasks)
-                    .swap_remove(index)
-                    .into_iter()
-                    .flat_map(|o| o.partitions.iter().map(|p| vec![p.clone()]))
-                    .collect(),
+            // The partitions of each producer that consumer task `index`
+            // reads, as DFD numbers them.
+            let run = index * read.partitions..(index + 1) * read.partitions;
+            let slice = match read.kind {
+                ReadKind::Shuffle => Some(run.clone()),
+                // DFD numbers a copy for each consumer task, but all read the
+                // one that `one_copy` made.
+                ReadKind::Broadcast => Some(0..read.partitions),
+                ReadKind::Coalesce => None,
             };
+            if let Some(slice) = slice {
+                inputs.push(Input::Shuffle(ShuffleRead {
+                    location: shuffle_location(ctx, query, read.stage)?,
+                    first: run.start,
+                    producers: producers
+                        .iter()
+                        .map(|o| shuffled(o)?.slice(slice.clone()))
+                        .collect::<Result<_>>()?,
+                }));
+                continue;
+            }
+            // Of a coalesce, every partition of its group of producers.
+            let mut partitions: Vec<Vec<String>> = groups(producers.iter().collect(), tasks)
+                .swap_remove(index)
+                .into_iter()
+                .flat_map(|o| o.partitions.iter().map(|p| vec![p.clone()]))
+                .collect();
             if partitions.len() > read.partitions {
                 return internal_err!("{} partitions for {}", partitions.len(), read.partitions);
             }
@@ -457,18 +458,25 @@ impl StageRun {
     }
 }
 
-/// Whether the tasks running `plan` split their rows by hash, for a shuffle.
-fn is_shuffled(plan: &Arc<dyn ExecutionPlan>) -> bool {
+/// How many times each row of the tasks running `plan` is read: once if they
+/// split their rows by hash, for a shuffle, or by every consumer task if they
+/// broadcast them. `None` if they do neither.
+fn copies(plan: &Arc<dyn ExecutionPlan>) -> Option<usize> {
+    if let Some(broadcast) = plan.downcast_ref::<BroadcastExec>() {
+        return Some(broadcast.consumer_task_count());
+    }
     plan.downcast_ref::<RepartitionExec>()
         .is_some_and(|r| matches!(r.partitioning(), Partitioning::Hash(..)))
+        .then_some(1)
 }
 
-/// How each of a stage's `tasks` is to pass its rows on.
+/// How each of a stage's tasks is to pass its rows on, with one of `shares`
+/// of what may pass through the client.
 fn shuffle_write(
     ctx: &TaskContext,
     query: Uuid,
     stage: usize,
-    tasks: usize,
+    shares: usize,
 ) -> Result<ShuffleWrite> {
     let extensions = &ctx.session_config().options().extensions;
     let (Some(d_cfg), Some(options)) = (
@@ -479,7 +487,7 @@ fn shuffle_write(
     };
     Ok(ShuffleWrite {
         location: shuffle_location(ctx, query, stage)?,
-        inline_bytes: options.shuffle_inline_bytes / tasks,
+        inline_bytes: options.shuffle_inline_bytes / shares,
         compression: d_cfg.compression.clone(),
     })
 }
@@ -545,13 +553,6 @@ fn task_metrics(outputs: &[Output]) -> Result<Vec<Option<TaskMetrics>>> {
         .iter()
         .map(|output| output.metrics.to_task_metrics().map(Some))
         .collect()
-}
-
-fn partition(output: &Output, p: usize) -> Result<String> {
-    match output.partitions.get(p) {
-        Some(partition) => Ok(partition.clone()),
-        None => internal_err!("no partition {p}"),
-    }
 }
 
 /// What task `index` of `count` running `plan` reads from other stages, in
