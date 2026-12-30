@@ -27,6 +27,7 @@ use datafusion_distributed::{
     DistributedLeafExec, NetworkBoundaryExt, NetworkBroadcastExec, NetworkCoalesceExec,
     NetworkShuffleExec, SessionStateBuilderExt,
 };
+use object_store::path::Path;
 use std::sync::Arc;
 use url::Url;
 
@@ -136,6 +137,12 @@ fn set(
     builder
 }
 
+/// The `distributed.two_step_shuffle_fanout_threshold` that makes every
+/// shuffle direct, its consumers reading every producer. For a shuffle of more
+/// partitions than the threshold, DFD plans a two-step one, whose partitions
+/// are laid out in a way that [`Exchange`] doesn't read.
+const DIRECT_SHUFFLES: usize = usize::MAX;
+
 /// DFD's planner, set up to run each stage with `backend`.
 pub(crate) fn with_planner(
     builder: SessionStateBuilder,
@@ -151,9 +158,7 @@ pub(crate) fn with_planner(
     let cfg = builder.config().get_or_insert_default();
     MapLambdaConfig::ensure_in_config(cfg);
     if let Some(d_cfg) = cfg.options_mut().extensions.get_mut::<DistributedConfig>() {
-        // `Exchange` reads a shuffle's partitions as a direct shuffle lays
-        // them out.
-        d_cfg.two_step_shuffle_fanout_threshold = usize::MAX;
+        d_cfg.two_step_shuffle_fanout_threshold = DIRECT_SHUFFLES;
     }
     let prev = std::mem::take(builder.query_planner());
     builder.with_query_planner(Arc::new(MapLambdaQueryPlanner { prev }))
@@ -225,9 +230,11 @@ impl QueryPlanner for MapLambdaQueryPlanner {
 /// `shuffle_location`, a shuffle passes through the client, so only partial
 /// aggregates may be shuffled, not rows.
 fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>, session: &dyn Session) -> Result<()> {
-    let location = session
-        .config_options()
-        .extensions
+    let extensions = &session.config_options().extensions;
+    let two_step_threshold = extensions
+        .get::<DistributedConfig>()
+        .map(|d_cfg| d_cfg.two_step_shuffle_fanout_threshold);
+    let location = extensions
         .get::<MapLambdaConfig>()
         .and_then(|options| options.shuffle_location.as_deref());
     plan.apply(|node| {
@@ -238,6 +245,12 @@ fn refuse_what_cant_run(plan: &Arc<dyn ExecutionPlan>, session: &dyn Session) ->
             return not_impl_err!("{} between stages", node.name());
         }
         if node.is::<NetworkShuffleExec>() {
+            if two_step_threshold != Some(DIRECT_SHUFFLES) {
+                return not_impl_err!(
+                    "a two-step shuffle, which distributed.two_step_shuffle_fanout_threshold \
+                     asks for: leave it unset"
+                );
+            }
             match location {
                 Some(location) => check_shuffle_location(location, session)?,
                 None if shuffles_partial_aggregate(node) => {}
@@ -281,6 +294,10 @@ fn check_shuffle_location(location: &str, session: &dyn Session) -> Result<()> {
     // would write the same object.
     if url.query().is_some() || url.fragment().is_some() {
         return plan_err!("map_lambda.shuffle_location is {location}, which has a ? or #");
+    }
+    // An object store's paths have no empty segments, as `a//b` does.
+    if let Err(e) = Path::from_url_path(url.path().trim_end_matches('/')) {
+        return plan_err!("map_lambda.shuffle_location is {location}, not a usable path: {e}");
     }
     let stores = &session.runtime_env().object_store_registry;
     if let Err(e) = stores.get_store(&url) {

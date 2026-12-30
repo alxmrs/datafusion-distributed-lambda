@@ -104,17 +104,38 @@ producer, and at most one GET per producer and consumer. A shuffle of up to
 instead, as a stage's other outputs do. The objects are compressed as
 `distributed.compression` says.
 
+Each consumer's share is itself split into partitions, as many as
+`datafusion.execution.target_partitions`, which it works on in parallel. By
+default that's the number of CPUs of the machine the client runs on, though a
+`stage` Lambda has two. Each partition of each producer adds a little to what's
+written, about 1.6 KB for 16 columns, so for a shuffle between hundreds of tasks,
+set it to 2.
+
 The client deletes a shuffle's objects once they've been read, with the
 credentials the session has for their bucket. In `dfl` it has those once a
 table in the bucket has been created, and until then a query that shuffles is
-refused. Some objects can be left behind, such as when a query fails, so add
-a [lifecycle
+refused.
+
+Some objects can be left behind, even by a query that succeeds. If a request
+to a Lambda is lost, map-lambda runs its task again, and the client only hears
+of the objects written by the run whose answer it gets. The same goes for a
+task that fails, or a client that's stopped. So add a [lifecycle
 rule](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html)
 to the bucket that expires objects under `dfl-shuffle/` after a day.
 
 A small enough table is instead broadcast, a copy sent to every task of the
 join, which needs no shuffle. DFD finds which are small from the files'
 statistics, so leave `datafusion.execution.collect_statistics` on for joins.
+
+A broadcast table's rows still pass through the client, in Lambda responses
+of at most 6 MB. A query that broadcasts more than that from one task fails
+with `Response payload size exceeded maximum allowed payload size`. To shuffle
+the join instead, turn broadcasts off:
+
+```sql
+SET datafusion.optimizer.hash_join_single_partition_threshold = 0;
+SET datafusion.optimizer.hash_join_single_partition_threshold_rows = 0;
+```
 
 ## Building
 

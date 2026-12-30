@@ -36,7 +36,7 @@ pub use metrics::Metrics;
 mod s3;
 pub use s3::S3Registry;
 pub mod shuffle;
-use shuffle::{ShuffleChannel, ShuffleSlice, ShuffleWrite, Shuffled};
+use shuffle::{ShuffleChannel, ShuffleRead, ShuffleWrite, Shuffled};
 
 /// The session a deployment's Lambdas decode and run tasks in: what its
 /// plans need to execute, such as an extension's codec and functions. What
@@ -102,8 +102,8 @@ pub enum Input {
     /// For each of its partitions, the base64 Arrow IPC streams that make it
     /// up.
     Partitions(Vec<Vec<String>>),
-    /// A shuffle's: for each task of the other stage, this task's share.
-    Shuffle(Vec<ShuffleSlice>),
+    /// This task's share of a shuffle.
+    Shuffle(ShuffleRead),
 }
 
 /// A task's output, or a combining dispatcher's state.
@@ -185,12 +185,12 @@ pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
             };
             let input = match inputs.next() {
                 Some(Input::Partitions(input)) => input,
-                Some(Input::Shuffle(slices)) => {
+                Some(Input::Shuffle(read)) => {
                     let Stage::Remote(stage) = boundary.input_stage() else {
                         return internal_err!("a shuffle of a stage never routed");
                     };
                     // The node stays, to read them through a `ShuffleChannel`.
-                    shuffles.insert(stage.num, slices.clone());
+                    shuffles.insert(stage.num, (read.clone(), node.schema()));
                     return Ok(Transformed::no(node));
                 }
                 None => return internal_err!("no input for {}", node.name()),
@@ -220,7 +220,10 @@ pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
         .with_distributed_channel_resolver(ShuffleChannel::new(shuffles));
     let task_ctx = Arc::new(TaskContext::from(&ctx.state()).with_session_config(config));
     let (partitions, shuffled) = match &task.shuffle {
-        Some(to) => (vec![], Some(shuffle::write(&plan, task_ctx, to).await?)),
+        Some(to) => {
+            let shuffled = shuffle::write(&plan, task_ctx, task.number, to).await?;
+            (vec![], Some(shuffled))
+        }
         None => {
             let schema = plan.schema();
             let partitions = collect_partitioned(Arc::clone(&plan), task_ctx)

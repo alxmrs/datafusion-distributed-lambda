@@ -1,5 +1,5 @@
 //! DFD's TPC-H and TPC-DS queries, each run in-process and returning what
-//! it does single-node, or, for TPC-DS's, refused while it's planned.
+//! it does single-node.
 //!
 //! The data is generated on first run, under cargo's target directory.
 
@@ -51,9 +51,7 @@ async fn run_tpch(joins: Joins) -> Result<()> {
         .into_iter()
         .map(|id| Ok((tpch::get_query(&id)?, id)))
         .collect::<Result<Vec<_>>>()?;
-    let refused = run_suite(&PathBuf::from(spec.dataset()), queries, joins).await?;
-    assert!(refused.is_empty(), "refused: {}", refused.join(", "));
-    Ok(())
+    run_suite(&PathBuf::from(spec.dataset()), queries, joins).await
 }
 
 /// Ignored, as its data takes minutes to generate. Scale factor 1, as at
@@ -74,8 +72,7 @@ async fn tpcds() -> Result<()> {
         .into_iter()
         .map(|id| Ok((tpcds::get_query(&id)?, id)))
         .collect::<Result<Vec<_>>>()?;
-    run_suite(&PathBuf::from(spec.dataset()), queries, Joins::Planned).await?;
-    Ok(())
+    run_suite(&PathBuf::from(spec.dataset()), queries, Joins::Planned).await
 }
 
 const QUERIES_AT_ONCE: usize = 4;
@@ -105,13 +102,9 @@ impl fmt::Display for Outcome {
     }
 }
 
-/// Returns the queries that were refused. Fails if any other returned
-/// something other than it does single-node, or an error.
-async fn run_suite(
-    data: &Path,
-    queries: Vec<(String, String)>,
-    joins: Joins,
-) -> Result<Vec<String>> {
+/// Fails if any query was refused, or returned an error, or something other
+/// than it does single-node.
+async fn run_suite(data: &Path, queries: Vec<(String, String)>, joins: Joins) -> Result<()> {
     let shuffles = tempfile::tempdir()?;
     let outcomes: Vec<_> = stream::iter(queries)
         .map(|(sql, id)| {
@@ -143,7 +136,8 @@ async fn run_suite(
         wrong.len(),
     );
     assert!(wrong.is_empty(), "wrong: {}", wrong.join(", "));
-    Ok(refused)
+    assert!(refused.is_empty(), "refused: {}", refused.join(", "));
+    Ok(())
 }
 
 async fn outcome(data: &Path, shuffles: &Path, joins: Joins, sql: &str) -> Outcome {

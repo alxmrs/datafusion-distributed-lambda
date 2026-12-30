@@ -11,6 +11,7 @@ futures = { workspace = true }
 http = { workspace = true }
 log = "0.4"
 map-lambda-client = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
+object_store = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 datafusion-distributed-lambda-worker = { path = "../worker" }
@@ -19,7 +20,6 @@ url = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-object_store = { workspace = true }
 tempfile = "3"
 datafusion-datasets = { git = "https://github.com/datafusion-contrib/datafusion-distributed", rev = "8089c6dc1fbc8437901f4535919d4e507cc2156e" }
 datafusion-distributed = { workspace = true, features = ["integration"] }
