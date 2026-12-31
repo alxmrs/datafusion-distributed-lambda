@@ -129,12 +129,13 @@ A small enough table is instead broadcast, a copy sent to every task of the
 join, which needs no shuffle. DFD finds which are small from the files'
 statistics, so leave `datafusion.execution.collect_statistics` on for joins.
 
-A broadcast table's rows are written to `map_lambda.shuffle_location` too,
-unless the copies sent to all the tasks come to less than
-`map_lambda.shuffle_inline_bytes`. Without a location they all pass through
-the client, and a table that's too large fails with `Response payload size
-exceeded maximum allowed payload size`, as Lambda's responses are limited to
-6 MB.
+A broadcast table's rows are written to `map_lambda.shuffle_location` too. As
+for a shuffle, a producer with few rows sends them through the client instead,
+but here each row counts once for every task it's sent to. So a small table
+may use S3 if one producer has all of it. Without a location all the rows
+pass through the client, and a table that's too large fails with `Response
+payload size exceeded maximum allowed payload size`, as Lambda's responses are
+limited to 6 MB.
 
 ## Building
 

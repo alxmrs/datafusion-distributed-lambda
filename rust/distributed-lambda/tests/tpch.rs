@@ -303,6 +303,25 @@ async fn broadcast_joins() -> Result<()> {
     Ok(())
 }
 
+/// What a broadcast may pass through the client is shared between the five
+/// tasks that write it, and counts the copy for each of the five that read it.
+/// Those that write `part` here have about 1.8 KB each: under a fifth of the
+/// limit, but over a twenty-fifth.
+#[tokio::test]
+async fn a_broadcast_counts_every_copy() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = session().await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    ctx.sql("SET map_lambda.shuffle_inline_bytes = 20000")
+        .await?;
+    let sql = "SELECT sum(l_extendedprice) FROM lineitem JOIN part ON l_partkey = p_partkey
+        WHERE p_size = 15";
+    check_sql(&ctx, sql).await?;
+    // A query that wrote rows there leaves an empty directory.
+    assert_eq!(dir.path().read_dir()?.count(), 1);
+    Ok(())
+}
+
 /// Each task runs its own share of a union's children, which it finds from
 /// its place in the stage.
 #[tokio::test]
