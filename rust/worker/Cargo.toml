@@ -15,6 +15,7 @@ datafusion-distributed = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }
 lambda_runtime = "1.0.1"
+libc = "0.2"
 map-lambda-combiner = { git = "https://github.com/tomwhite/map-lambda", tag = "v0.4.0" }
 object_store = { workspace = true }
 serde = { workspace = true }

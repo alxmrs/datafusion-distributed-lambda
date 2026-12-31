@@ -99,9 +99,11 @@ under `dfl-shuffle/`, in the buckets given to `--allow-bucket`.
 
 Each producer writes one object holding every consumer's share, and each
 consumer reads its own with a range request, so a shuffle makes one PUT per
-producer, and at most one GET per producer and consumer. A shuffle of up to
-`map_lambda.shuffle_inline_bytes` (1 MiB by default) goes through the client
-instead, as a stage's other outputs do. The objects are compressed as
+producer, and at most one GET per producer and consumer. A producer with few
+rows sends them through the client instead, as a stage's other outputs are.
+Few means at most its share of `map_lambda.shuffle_inline_bytes` (1 MiB by
+default), which the producers split equally, so when one of them has most of
+the rows, even a small shuffle may use S3. The objects are compressed as
 `distributed.compression` says.
 
 Each consumer's share is itself split into partitions, as many as

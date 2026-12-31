@@ -614,7 +614,9 @@ mod tests {
         let other = streams(shuffled.slice(2..3)?, &plan, &ctx, &reads);
         assert!(left[0].next().now_or_never().is_none());
 
-        for rows in [left.pop().unwrap()].into_iter().chain(other) {
+        // The other slice first: reading the rest of this one would finish the
+        // read that was left, and so give back its permit.
+        for rows in other.into_iter().chain(left.pop()) {
             let rows = rows.try_collect::<Vec<_>>();
             let rows = timeout(Duration::from_secs(10), rows).await;
             assert!(!rows.expect("blocked")?.is_empty());
