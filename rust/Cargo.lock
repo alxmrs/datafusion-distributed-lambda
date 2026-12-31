@@ -2031,6 +2031,7 @@ dependencies = [
  "futures",
  "http 1.5.0",
  "lambda_runtime",
+ "libc",
  "map-lambda-combiner",
  "object_store",
  "serde",

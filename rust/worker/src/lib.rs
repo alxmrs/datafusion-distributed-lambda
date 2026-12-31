@@ -74,9 +74,27 @@ pub async fn run_stage<W: WorkerSession>() -> std::result::Result<(), lambda_run
     let ctx = context::<W>()?;
     let handler = |event: LambdaEvent<Request>| {
         let ctx = ctx.clone();
-        async move { Ok::<_, lambda_runtime::Error>(run_task(&ctx, &event.payload.task).await?) }
+        async move {
+            let ran = run_task(&ctx, &event.payload.task).await;
+            release_memory();
+            Ok::<_, lambda_runtime::Error>(ran?)
+        }
     };
     lambda_runtime::run(service_fn(handler)).await
+}
+
+/// Gives the memory that a task has freed back to the system.
+///
+/// AWS runs a Lambda's next task in the same process, and glibc's allocator
+/// keeps much of what's freed, scattered so that later tasks reuse little of
+/// it. Splitting rows between many partitions leaves the most: a task that
+/// wrote a 60 MB shuffle left the process 150 to 300 MB larger each time.
+fn release_memory() {
+    // SAFETY: it takes no pointers, and may be called at any time.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// One task: its plan, and what it reads from other stages.
