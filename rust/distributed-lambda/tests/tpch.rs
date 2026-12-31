@@ -310,7 +310,8 @@ async fn broadcast_joins() -> Result<()> {
 #[tokio::test]
 async fn a_broadcast_counts_every_copy() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let ctx = session().await?;
+    // Each partition adds to what they write.
+    let ctx = session_with(SessionConfig::new().with_target_partitions(16)).await?;
     shuffle_to(&ctx, dir.path()).await?;
     ctx.sql("SET map_lambda.shuffle_inline_bytes = 20000")
         .await?;
