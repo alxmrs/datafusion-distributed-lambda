@@ -37,6 +37,12 @@ extensions_options! {
         /// The combine stage's tasks: how many dispatchers. At least two, as
         /// DFD folds a one-task stage into the stage above it.
         pub dispatchers: usize, default = 2
+        /// Whether an aggregate of one scan is combined by the dispatchers, in
+        /// a tree, and finished in the client. That suits few groups, as each
+        /// dispatcher returns all of its own in one Lambda response, of at
+        /// most 6 MB. Otherwise the groups are shuffled, as any other
+        /// aggregate's are, and finished by a stage of Lambdas.
+        pub reduction_tree: bool, default = true
         /// The project the lambdas were deployed as, which prefixes their
         /// names on AWS. Must match the project in
         /// `datafusion_distributed_lambda/deploy.toml`.
@@ -83,6 +89,9 @@ pub trait MapLambdaExt: Sized {
     /// Sets [`MapLambdaConfig::dispatchers`].
     fn with_map_lambda_dispatchers(self, dispatchers: usize) -> Result<Self>;
 
+    /// Sets [`MapLambdaConfig::reduction_tree`].
+    fn with_map_lambda_reduction_tree(self, reduction_tree: bool) -> Result<Self>;
+
     /// Sets [`MapLambdaConfig::project`].
     fn with_map_lambda_project(self, project: &str) -> Result<Self>;
 
@@ -103,6 +112,10 @@ impl MapLambdaExt for SessionStateBuilder {
 
     fn with_map_lambda_dispatchers(self, dispatchers: usize) -> Result<Self> {
         Ok(set(self, |options| options.dispatchers = dispatchers))
+    }
+
+    fn with_map_lambda_reduction_tree(self, reduction_tree: bool) -> Result<Self> {
+        Ok(set(self, |options| options.reduction_tree = reduction_tree))
     }
 
     fn with_map_lambda_project(self, project: &str) -> Result<Self> {
@@ -165,6 +178,12 @@ pub(crate) fn with_planner(
     }
     let prev = std::mem::take(builder.query_planner());
     builder.with_query_planner(Arc::new(MapLambdaQueryPlanner { prev }))
+}
+
+/// Whether the session's [`MapLambdaConfig::reduction_tree`] is on.
+pub(crate) fn reduction_tree(options: &ConfigOptions) -> bool {
+    let map_lambda = options.extensions.get::<MapLambdaConfig>();
+    map_lambda.is_some_and(|options| options.reduction_tree)
 }
 
 /// The leaf stage's tasks, and the combine stage's, for a session set up

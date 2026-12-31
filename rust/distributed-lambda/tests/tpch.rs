@@ -120,6 +120,25 @@ async fn status_limit() -> Result<()> {
     check("status-limit").await
 }
 
+/// Without the reduction tree, an aggregate of one scan is shuffled, and
+/// finished by a stage of its own.
+#[tokio::test]
+async fn aggregate_with_many_groups() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = session().await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    let sql = "SELECT l_orderkey, sum(l_quantity) AS quantity FROM lineitem
+        GROUP BY l_orderkey ORDER BY quantity DESC, l_orderkey LIMIT 10";
+    for (tree, queries_shuffled) in [(true, 0), (false, 1)] {
+        ctx.sql(&format!("SET map_lambda.reduction_tree = {tree}"))
+            .await?;
+        check_sql(&ctx, sql).await?;
+        // A query that wrote rows there leaves an empty directory.
+        assert_eq!(dir.path().read_dir()?.count(), queries_shuffled);
+    }
+    Ok(())
+}
+
 /// Each query's stages run afresh, though they share stage numbers.
 #[tokio::test]
 async fn queries_in_one_session() -> Result<()> {

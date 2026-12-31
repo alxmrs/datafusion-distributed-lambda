@@ -126,7 +126,18 @@ task that fails, or a client that's stopped. So add a [lifecycle
 rule](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html)
 to the bucket that expires objects under `dfl-shuffle/` after a day.
 
-A small enough table is instead broadcast, a copy sent to every task of the
+An aggregate of one table, such as Q1, isn't shuffled unless you ask for it.
+Its groups are combined by the dispatchers and finished in the client, which is
+fastest when there are few of them. When there are many, a dispatcher's are too
+large for a Lambda's response, of at most 6 MB, and the query fails with
+`Response payload size exceeded maximum allowed payload size`. To shuffle the
+groups instead, and finish them in a stage of Lambdas:
+
+```sql
+SET map_lambda.reduction_tree = false;
+```
+
+A small enough table in a join is broadcast, a copy sent to every task of the
 join, which needs no shuffle. DFD finds which are small from the files'
 statistics, so leave `datafusion.execution.collect_statistics` on for joins.
 
