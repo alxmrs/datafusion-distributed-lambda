@@ -46,7 +46,7 @@ use http::HeaderMap;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use tokio::sync::{OnceCell, Semaphore};
+use tokio::sync::OnceCell;
 use tokio::time::timeout;
 use url::Url;
 use uuid::Uuid;
@@ -64,7 +64,7 @@ struct Inner {
     queries: Mutex<HashMap<Uuid, Query>>,
     /// Shared by every read of a shuffle that the client makes itself, for a
     /// plan's head.
-    reads: Arc<Semaphore>,
+    reads: Arc<shuffle::Reads>,
 }
 
 #[derive(Default)]
@@ -117,7 +117,7 @@ impl Exchange {
         Self(Arc::new(Inner {
             backend,
             queries: Mutex::default(),
-            reads: shuffle::reads(),
+            reads: Arc::default(),
         }))
     }
 

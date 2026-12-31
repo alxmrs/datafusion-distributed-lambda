@@ -59,6 +59,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Semaphore;
 use url::Url;
 use uuid::Uuid;
@@ -131,11 +132,38 @@ pub struct ShuffleSource<'a> {
     /// Of the producers' plan.
     pub schema: &'a SchemaRef,
     pub runtime: &'a Arc<RuntimeEnv>,
-    /// A permit of which each read holds.
-    pub reads: &'a Arc<Semaphore>,
+    pub reads: &'a Arc<Reads>,
+}
+
+/// The reads of a task, or of the client.
+pub struct Reads {
+    /// One of which each read of an object holds.
+    permits: Semaphore,
+    /// Read so far, from objects or inline.
+    bytes: AtomicUsize,
+}
+
+impl Default for Reads {
+    fn default() -> Self {
+        Self {
+            permits: Semaphore::new(MAX_READS),
+            bytes: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl Reads {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.load(Ordering::Relaxed)
+    }
 }
 
 impl Shuffled {
+    /// The blob's bytes.
+    pub(crate) fn bytes(&self) -> usize {
+        self.lengths.iter().sum()
+    }
+
     /// The URL of the object holding the blob, written to `location`, if it
     /// isn't inline.
     pub fn object(&self, location: &str) -> Option<String> {
@@ -220,13 +248,13 @@ impl ShuffleSlice {
         &self,
         location: Option<&str>,
         runtime: &RuntimeEnv,
-        reads: &Semaphore,
+        reads: &Reads,
     ) -> Result<Bytes> {
         let len: usize = self.lengths.iter().sum();
         let bytes = match (&self.data, location) {
             (Data::Inline(share), _) => BASE64_STANDARD.decode(share).map_err(external)?.into(),
             (Data::Object(name), Some(location)) => {
-                let _permit = reads.acquire().await.map_err(external)?;
+                let _permit = reads.permits.acquire().await.map_err(external)?;
                 let (store, path) = locate(runtime, &object_url(location, name))?;
                 let (start, end) = (self.start as u64, (self.start + len) as u64);
                 store.get_range(&path, start..end).await?
@@ -238,13 +266,9 @@ impl ShuffleSlice {
         if bytes.len() != len {
             return internal_err!("{} of {len} bytes of a shuffle", bytes.len());
         }
+        reads.bytes.fetch_add(len, Ordering::Relaxed);
         Ok(bytes)
     }
-}
-
-/// Reads for a task, or for the client.
-pub fn reads() -> Arc<Semaphore> {
-    Arc::new(Semaphore::new(MAX_READS))
 }
 
 /// Deletes the objects at `urls`.
@@ -410,14 +434,14 @@ fn compact_column(column: &ArrayRef) -> Result<ArrayRef> {
 pub(crate) struct ShuffleChannel {
     /// This task's share of each stage it reads, and the stage's schema.
     stages: Arc<HashMap<usize, (ShuffleRead, SchemaRef)>>,
-    reads: Arc<Semaphore>,
+    reads: Arc<Reads>,
 }
 
 impl ShuffleChannel {
-    pub(crate) fn new(stages: HashMap<usize, (ShuffleRead, SchemaRef)>) -> Self {
+    pub(crate) fn new(stages: HashMap<usize, (ShuffleRead, SchemaRef)>, reads: Arc<Reads>) -> Self {
         Self {
             stages: Arc::new(stages),
-            reads: reads(),
+            reads,
         }
     }
 }
@@ -559,7 +583,7 @@ mod tests {
         slice: ShuffleSlice,
         plan: &Arc<dyn ExecutionPlan>,
         ctx: &TaskContext,
-        reads: &Arc<Semaphore>,
+        reads: &Arc<Reads>,
     ) -> Vec<BoxStream<'static, Result<RecordBatch>>> {
         slice.streams(&ShuffleSource {
             location: Some(LOCATION),
@@ -587,7 +611,7 @@ mod tests {
             let shuffled = written(&three_keys()?, &ctx, inline_bytes).await?;
             assert_eq!(shuffled.object(LOCATION).is_some(), by_object);
             let mut got = vec![];
-            for rows in streams(shuffled.slice(SHARE)?, &plan, &ctx, &reads()) {
+            for rows in streams(shuffled.slice(SHARE)?, &plan, &ctx, &Arc::default()) {
                 got.push(rows.try_collect::<Vec<_>>().await?);
             }
             assert_eq!(got, want);
@@ -613,7 +637,10 @@ mod tests {
         let ctx = context(Duration::from_millis(50));
         let plan = producer(vec![integers(0..3000)], PARTITIONS)?;
         let shuffled = written(&plan, &ctx, 0).await?;
-        let reads = Arc::new(Semaphore::new(1));
+        let reads = Arc::new(Reads {
+            permits: Semaphore::new(1),
+            ..Reads::default()
+        });
         let mut left = streams(shuffled.slice(0..2)?, &plan, &ctx, &reads);
         let other = streams(shuffled.slice(2..3)?, &plan, &ctx, &reads);
         assert!(left[0].next().now_or_never().is_none());

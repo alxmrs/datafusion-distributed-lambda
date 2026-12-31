@@ -4,10 +4,15 @@
 //! Reads the data DFD's own TPC-H tests generate, or `TPCH_DATA`.
 
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::SessionStateBuilder;
+use datafusion::physical_plan::collect;
 use datafusion::prelude::{SessionConfig, SessionContext};
-use datafusion_distributed::{DistributedExt, display_plan_ascii};
+use datafusion_distributed::{
+    DistributedExt, DistributedMetricsFormat, NetworkBoundaryExt, Stage, display_plan_ascii,
+    rewrite_distributed_plan_with_metrics,
+};
 use datafusion_distributed_lambda::testing::InProcessExt;
 use datafusion_distributed_lambda::{MapLambdaExt, StageCalls};
 use object_store::local::LocalFileSystem;
@@ -442,6 +447,39 @@ async fn explain_analyze_shows_the_lambdas_metrics() -> Result<()> {
     }
     assert!(explained.contains("bytes_scanned="));
     assert!(explained.contains("mode=PartialReduce"));
+    Ok(())
+}
+
+/// Each task says how much it wrote to a shuffle, and how much it read: here,
+/// as nothing is broadcast, all that was written, once.
+#[tokio::test]
+async fn shuffled_bytes_are_measured() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let ctx = session_with(collecting_statistics(false)).await?;
+    shuffle_to(&ctx, dir.path()).await?;
+    let sql = "SELECT count(*) FROM orders JOIN lineitem ON o_orderkey = l_orderkey";
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+    let format = DistributedMetricsFormat::Aggregated;
+    let plan = rewrite_distributed_plan_with_metrics(plan, format).await?;
+    let (mut written, mut read) = (0, 0);
+    plan.apply(|node| {
+        if let Some(boundary) = node.as_network_boundary()
+            && let Stage::Local(stage) = boundary.input_stage()
+        {
+            let total = |name| {
+                stage
+                    .metrics_set
+                    .sum_by_name(name)
+                    .map_or(0, |v| v.as_usize())
+            };
+            written += total("shuffle_bytes_written");
+            read += total("shuffle_bytes_read");
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    assert!(written > 0);
+    assert_eq!(read, written);
     Ok(())
 }
 

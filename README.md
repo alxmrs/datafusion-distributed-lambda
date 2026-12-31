@@ -204,7 +204,10 @@ statements in `~/.datafusionrc`, or the files given with `-r`, run before
 the shell starts. `EXPLAIN` shows the stages; `EXPLAIN ANALYZE` runs the
 query and shows them with what each Lambda recorded: its operators'
 metrics, and in each stage's header, each task's time in its Lambda
-(`lambda_time`) and whether it was a cold start.
+(`lambda_time`), whether it was a cold start, and its S3 requests. For a
+stage that takes part in a [shuffle](#shuffles) or a broadcast, the header also
+has the bytes each task wrote to it (`shuffle_bytes_written`) or read from it
+(`shuffle_bytes_read`), compressed, whether they went by S3 or the client.
 
 In CloudShell, a table of many files can fail with `Non-success status from
 HTTP credential provider: StatusCode(429)`: datafusion-cli fetches

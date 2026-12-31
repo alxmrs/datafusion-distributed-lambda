@@ -64,16 +64,19 @@ impl ObjectStoreRegistry for S3Registry {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Requests {
     pub gets: usize,
+    pub puts: usize,
     pub lists: usize,
 }
 
 static GETS: AtomicUsize = AtomicUsize::new(0);
+static PUTS: AtomicUsize = AtomicUsize::new(0);
 static LISTS: AtomicUsize = AtomicUsize::new(0);
 
 impl Requests {
     pub(crate) fn so_far() -> Self {
         Self {
             gets: GETS.load(Ordering::Relaxed),
+            puts: PUTS.load(Ordering::Relaxed),
             lists: LISTS.load(Ordering::Relaxed),
         }
     }
@@ -81,6 +84,7 @@ impl Requests {
     pub(crate) fn since(self, before: Self) -> Self {
         Self {
             gets: self.gets - before.gets,
+            puts: self.puts - before.puts,
             lists: self.lists - before.lists,
         }
     }
@@ -90,7 +94,8 @@ const KEYS_PER_LIST_PAGE: usize = 1000;
 
 /// Counts its store's requests. `get_ranges` must stay the trait's default,
 /// which goes through `get_opts`: the inner store's wouldn't be counted.
-/// HEADs go through `get_opts` too, and are billed as GETs.
+/// HEADs go through `get_opts` too, and are billed as GETs. A multipart upload
+/// isn't counted, as no task makes one.
 #[derive(Debug)]
 struct Counted {
     store: Arc<dyn ObjectStore>,
@@ -127,6 +132,7 @@ impl ObjectStore for Counted {
         payload: PutPayload,
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
+        PUTS.fetch_add(1, Ordering::Relaxed);
         self.writes.put_opts(location, payload, opts).await
     }
 
@@ -188,7 +194,7 @@ mod tests {
     use object_store::memory::InMemory;
 
     #[tokio::test]
-    async fn counts_ranges_heads_and_list_pages() -> object_store::Result<()> {
+    async fn counts_requests_as_s3_bills_them() -> object_store::Result<()> {
         let inner: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let store = Counted {
             store: Arc::clone(&inner),
@@ -208,7 +214,10 @@ mod tests {
         }
         store.list(Some(&Path::from("b"))).count().await;
         let made = Requests::so_far().since(before);
-        assert_eq!((made.gets, made.lists), (3, 1));
+        assert_eq!(
+            (made.gets, made.puts, made.lists),
+            (3, KEYS_PER_LIST_PAGE, 1)
+        );
         Ok(())
     }
 }

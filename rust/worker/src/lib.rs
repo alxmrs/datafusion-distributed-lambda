@@ -36,7 +36,8 @@ pub use metrics::Metrics;
 mod s3;
 pub use s3::S3Registry;
 pub mod shuffle;
-use shuffle::{ShuffleChannel, ShuffleRead, ShuffleWrite, Shuffled};
+use metrics::ShuffleBytes;
+use shuffle::{Reads, ShuffleChannel, ShuffleRead, ShuffleWrite, Shuffled};
 
 /// The session a deployment's Lambdas decode and run tasks in: what its
 /// plans need to execute, such as an extension's codec and functions. What
@@ -228,6 +229,8 @@ pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
     if inputs.next().is_some() {
         return internal_err!("more inputs than network boundaries");
     }
+    let reads = Arc::new(Reads::default());
+    let shuffles_read = !shuffles.is_empty();
     // Plan nodes such as a union's isolator pick their share by it.
     let config = ctx
         .copied_config()
@@ -235,7 +238,7 @@ pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
             task_index: task.number,
             task_count: task.count,
         }))
-        .with_distributed_channel_resolver(ShuffleChannel::new(shuffles));
+        .with_distributed_channel_resolver(ShuffleChannel::new(shuffles, Arc::clone(&reads)));
     let task_ctx = Arc::new(TaskContext::from(&ctx.state()).with_session_config(config));
     let (partitions, shuffled) = match &task.shuffle {
         Some(to) => {
@@ -253,6 +256,10 @@ pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
         }
     };
     let nodes = metrics::plan_metrics(&plan)?;
+    let shuffle_bytes = ShuffleBytes {
+        read: shuffles_read.then(|| reads.bytes()),
+        written: shuffled.as_ref().map(Shuffled::bytes),
+    };
     Ok(Output {
         partitions,
         shuffled,
@@ -263,6 +270,7 @@ pub async fn run_task(ctx: &SessionContext, task: &Task) -> Result<Output> {
                 start.elapsed(),
                 cold,
                 s3::Requests::so_far().since(requests),
+                shuffle_bytes,
             ),
         )?,
         leaves: vec![],
