@@ -2106,6 +2106,7 @@ dependencies = [
  "http",
  "log",
  "map-lambda-client",
+ "object_store",
  "serde",
  "serde_json",
  "tokio",
