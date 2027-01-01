@@ -62,6 +62,7 @@ Each benchmark has a page explaining how it was run, and how to run it.
 | Benchmark | Data | Lambdas | Time | Cost | Checked against |
 |---|---|---|---|---|---|
 | [TPC-H Q1](docs/benchmarks/tpch-q1.md), cold | `lineitem`, scale factor 1000 | 930 | 4.2s | $0.072 | DataFusion (scale factor 0.02) |
+| [TPC-H Q12](docs/benchmarks/tpch-q12.md), warm | `orders` and `lineitem`, scale factor 1000 | 800 | 27s | $0.21 | DuckDB |
 
 ## How it works
 
