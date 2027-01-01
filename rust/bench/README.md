@@ -15,6 +15,9 @@ cargo run --release -- run \
   and it holds the results. `--data` is where the tables are.
 - `--tables` limits the tables registered, such as `--tables lineitem` for
   Q1 and Q6.
+- `--shuffle-location` is where [shuffles](../../README.md#shuffles) are
+  written, such as `s3://<bucket>/dfl-shuffle/`. Queries that shuffle rows need
+  it.
 - `--local` runs against a `cargo lambda watch`; `--in-process` invokes no
   Lambda.
 - S3 credentials come from the AWS SDK's chain (environment, profiles,
